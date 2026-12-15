@@ -19,6 +19,7 @@ code with a smaller dependency footprint, working fallbacks and tests.
    2. propose   all five write a passage            (concurrently)
                                       |
    3. judge     Coordinator scores coherence, character consistency, arc fit
+                (blind: proposals are unlabelled and shuffled)
                                       |
    4. check     consistency check of the kept passage against memory
                                       |
@@ -77,7 +78,8 @@ dreamscape render runs/<id>                 # --no-narration, --images placehold
 dreamscape run "..." --rounds 5             # all three steps
 ```
 
-Each run is a folder under `runs/` with `story.json`, `story.md`, `scenes.json`, and the
+Each run is a folder under `runs/` with `story.json`, `story.md`, `rounds.json` (every round's
+intents, proposals and judge scores), `scenes.json`, and the
 generated images, audio and `story.mp4`, so any step can be re-run on its own.
 
 `--offline` swaps the LLM for canned responses. The text is filler, but every stage runs,

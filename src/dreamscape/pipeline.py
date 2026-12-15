@@ -9,7 +9,7 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
-from .engine import EventHandler, StoryEngine
+from .engine import EventHandler, RoundResult, StoryEngine
 from .llm import LLM
 from .memory import StoryMemory
 from .scenes import Scene, build_scenes
@@ -38,6 +38,10 @@ class Run:
         return self.path / "story.json"
 
     @property
+    def rounds_file(self) -> Path:
+        return self.path / "rounds.json"
+
+    @property
     def scenes_file(self) -> Path:
         return self.path / "scenes.json"
 
@@ -48,6 +52,17 @@ class Run:
     def save_story(self, memory: StoryMemory) -> None:
         self.story_file.write_text(json.dumps(memory.to_dict(), indent=2, ensure_ascii=False), encoding="utf-8")
         (self.path / "story.md").write_text(f"# {memory.prompt}\n\n{memory.text()}\n", encoding="utf-8")
+
+    def save_rounds(self, results: list[RoundResult]) -> None:
+        """Keep every round's intents, proposals and verdict, not just the winning passage.
+
+        This is the raw material for judge-bias and agent-win-rate analysis.
+        """
+        payload = [r.to_dict() for r in results]
+        self.rounds_file.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    def load_rounds(self) -> list[dict]:
+        return json.loads(self.rounds_file.read_text(encoding="utf-8"))
 
     def load_story(self) -> StoryMemory:
         return StoryMemory.from_dict(json.loads(self.story_file.read_text(encoding="utf-8")))
@@ -72,12 +87,13 @@ def write_story(
     created_here = run is None
     run = run or Run.create(root)
     try:
-        memory, _ = StoryEngine(llm, on_event=on_event).write(prompt, rounds)
+        memory, results = StoryEngine(llm, on_event=on_event).write(prompt, rounds)
     except BaseException:
         if created_here:
             shutil.rmtree(run.path, ignore_errors=True)  # don't leave empty run folders behind
         raise
     run.save_story(memory)
+    run.save_rounds(results)
     return run
 
 

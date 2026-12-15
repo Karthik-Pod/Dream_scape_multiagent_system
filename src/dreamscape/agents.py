@@ -8,6 +8,8 @@ attach to a proposal (e.g. the Character agent reports character updates).
 from __future__ import annotations
 
 import logging
+import random
+import string
 from dataclasses import dataclass, field
 
 from .llm import LLM, complete_json
@@ -146,8 +148,10 @@ class StoryAgent:
 class Verdict:
     winner: str
     reasoning: str
-    scores: dict[str, float] = field(default_factory=dict)
+    scores: dict[str, float] = field(default_factory=dict)  # keyed by agent name, de-anonymised
     fallback: bool = False
+    # Agents in the order the judge saw them, so position bias can be measured later.
+    shown_order: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -157,47 +161,63 @@ class ConsistencyReport:
 
 
 class Coordinator:
-    """Scores proposals against the story so far and picks the one to keep."""
+    """Scores proposals against the story so far and picks the one to keep.
+
+    Judging is blind: proposals are shown under neutral labels (A, B, ...) in a
+    shuffled order, so the judge cannot favour an agent by name or by position.
+    Labels are mapped back to agent names before the verdict leaves this class.
+    """
 
     CRITERIA = ("coherence", "character_consistency", "arc_fit")
 
-    def __init__(self, llm: LLM):
+    def __init__(self, llm: LLM, rng: random.Random | None = None):
         self.llm = llm
+        # Injectable so experiments and tests can fix the shuffle with a seed.
+        self.rng = rng or random.Random()
 
     def judge(self, proposals: list[Proposal], ctx: RoundContext) -> Verdict:
         candidates = [p for p in proposals if p.segment]
         if not candidates:
             raise ValueError("no usable proposals this round")
         if len(candidates) == 1:
-            return Verdict(candidates[0].agent, "only one usable proposal", fallback=True)
+            only = candidates[0].agent
+            return Verdict(only, "only one usable proposal", fallback=True, shown_order=[only])
 
-        listing = "\n\n".join(f"[{p.agent}] (tone: {p.tone})\n{p.segment}" for p in candidates)
+        shuffled = candidates[:]
+        self.rng.shuffle(shuffled)
+        labelled = dict(zip(_labels(len(shuffled)), shuffled, strict=True))
+        shown_order = [p.agent for p in shuffled]
+
+        listing = "\n\n".join(f"[{label}] (tone: {p.tone})\n{p.segment}" for label, p in labelled.items())
         system = (
-            "You are the coordinator of a writers' room. Score each proposal from 1-10 on "
+            "You are the coordinator of a writers' room. The proposals are anonymous and listed in "
+            "random order; judge only the text. Score each proposal from 1-10 on "
             f"{', '.join(self.CRITERIA)} and pick the best continuation.\n"
-            'Return JSON: {"winner": agent name, "reasoning": str, '
-            '"scores": {agent name: total score}}'
+            'Return JSON: {"winner": proposal label, "reasoning": str, '
+            '"scores": {proposal label: total score}}'
         )
         user = f"{_context_block(ctx)}\n\nProposals:\n{listing}"
-        names = {p.agent for p in candidates}
         try:
             data = complete_json(self.llm, system, user, tier="smart", temperature=0.2, max_tokens=600)
         except Exception as exc:  # noqa: BLE001 - judging failure should not end the story
             log.warning("Coordinator failed (%s); keeping the longest proposal", exc)
-            return self._fallback(candidates, "coordinator unavailable")
+            return self._fallback(candidates, "coordinator unavailable", shown_order)
 
-        winner = str(data.get("winner", "")).strip()
-        if winner not in names:
-            log.warning("Coordinator picked unknown agent %r; keeping the longest proposal", winner)
-            return self._fallback(candidates, f"invalid winner {winner!r}")
+        label = _parse_label(data.get("winner"))
+        if label not in labelled:
+            log.warning("Coordinator picked unknown proposal %r; keeping the longest", data.get("winner"))
+            return self._fallback(candidates, f"invalid winner {data.get('winner')!r}", shown_order)
 
         scores = {}
-        for agent, score in (data.get("scores") or {}).items():
+        for raw_label, score in (data.get("scores") or {}).items():
+            proposal = labelled.get(_parse_label(raw_label))
+            if proposal is None:
+                continue
             try:
-                scores[str(agent)] = float(score)
+                scores[proposal.agent] = float(score)
             except (TypeError, ValueError):
                 continue
-        return Verdict(winner, str(data.get("reasoning", "")), scores)
+        return Verdict(labelled[label].agent, str(data.get("reasoning", "")), scores, shown_order=shown_order)
 
     def check_consistency(self, segment: str, ctx: RoundContext) -> ConsistencyReport:
         system = (
@@ -213,6 +233,20 @@ class Coordinator:
         return ConsistencyReport(bool(data.get("consistent", True)), [str(i) for i in data.get("issues", [])])
 
     @staticmethod
-    def _fallback(candidates: list[Proposal], reason: str) -> Verdict:
+    def _fallback(candidates: list[Proposal], reason: str, shown_order: list[str]) -> Verdict:
         longest = max(candidates, key=lambda p: len(p.segment))
-        return Verdict(longest.agent, f"fallback ({reason})", fallback=True)
+        return Verdict(longest.agent, f"fallback ({reason})", fallback=True, shown_order=shown_order)
+
+
+def _labels(n: int) -> list[str]:
+    if n > len(string.ascii_uppercase):
+        raise ValueError(f"cannot label {n} proposals")
+    return list(string.ascii_uppercase[:n])
+
+
+def _parse_label(value: object) -> str:
+    """Accept "B", "b", "[B]" or "Proposal B" from the judge and return "B"."""
+    text = str(value or "").strip().strip("[]").strip()
+    if text.lower().startswith("proposal"):
+        text = text[len("proposal") :].strip()
+    return text.upper()
