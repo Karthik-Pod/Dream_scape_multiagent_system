@@ -1,9 +1,19 @@
+import threading
+
 import httpx
 import pytest
 from openai import BadRequestError, RateLimitError
 
 from dreamscape.config import Settings
-from dreamscape.llm import LLMError, Provider, ProviderChain, complete_json, parse_json_object, retry_delay
+from dreamscape.llm import (
+    LLMError,
+    Provider,
+    ProviderChain,
+    RateLimiter,
+    complete_json,
+    parse_json_object,
+    retry_delay,
+)
 
 
 @pytest.mark.parametrize(
@@ -105,9 +115,26 @@ def test_retry_delay(message, headers, expected):
     assert retry_delay(_error(RateLimitError, 429, message, headers)) == pytest.approx(expected)
 
 
+class FakeClock:
+    """Deterministic monotonic clock: sleeping advances time instead of blocking."""
+
+    def __init__(self):
+        self.now = 1000.0
+        self.sleeps = []
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
 def test_rate_limit_is_retried_after_suggested_wait(monkeypatch):
-    sleeps = []
-    monkeypatch.setattr("dreamscape.llm.time.sleep", sleeps.append)
+    clock = FakeClock()
+    monkeypatch.setattr("dreamscape.llm.time.monotonic", clock.monotonic)
+    monkeypatch.setattr("dreamscape.llm.time.sleep", clock.sleep)
+    sleeps = clock.sleeps
     provider, completions = _provider_with([_error(RateLimitError, 429, "try again in 2s"), '{"ok": 1}'])
     assert _call(provider) == '{"ok": 1}'
     assert sleeps == [pytest.approx(2.5)]
@@ -137,12 +164,84 @@ def test_reasoning_effort_only_for_reasoning_models():
     assert "reasoning_effort" not in completions.calls[0]
 
 
-def test_throttle_spaces_requests(monkeypatch):
-    clock = iter([100.0, 100.0, 101.0, 107.0])
-    sleeps = []
-    monkeypatch.setattr("dreamscape.llm.time.monotonic", lambda: next(clock))
-    monkeypatch.setattr("dreamscape.llm.time.sleep", sleeps.append)
+def test_provider_limiter_spaces_requests(monkeypatch):
+    clock = FakeClock()
+    monkeypatch.setattr("dreamscape.llm.time.monotonic", clock.monotonic)
+    monkeypatch.setattr("dreamscape.llm.time.sleep", clock.sleep)
     provider = Provider("groq", "http://unused", "key", {"fast": "m"}, requests_per_minute=10)
-    provider._throttle()
-    provider._throttle()
-    assert sleeps == [pytest.approx(5.0)]
+    provider.limiter.acquire()
+    clock.now += 1.0  # first call took 1s
+    provider.limiter.acquire()
+    assert clock.sleeps == [pytest.approx(5.0)]
+
+
+def test_limiter_spaces_requests_evenly():
+    clock = FakeClock()
+    limiter = RateLimiter(30, clock=clock.monotonic, sleep=clock.sleep)  # one request every 2s
+    for _ in range(3):
+        limiter.acquire()
+    assert clock.sleeps == [pytest.approx(2.0), pytest.approx(2.0)]
+
+
+def test_limiter_without_rpm_only_honours_pauses():
+    clock = FakeClock()
+    limiter = RateLimiter(0, clock=clock.monotonic, sleep=clock.sleep)
+    limiter.acquire()
+    limiter.acquire()
+    assert clock.sleeps == []
+    limiter.pause(4.0)
+    limiter.acquire()
+    assert clock.sleeps == [pytest.approx(4.0)]
+
+
+def test_pause_after_429_holds_back_other_callers(monkeypatch):
+    """A 429 seen by one job must delay the next request of every job sharing the provider."""
+    clock = FakeClock()
+    monkeypatch.setattr("dreamscape.llm.time.monotonic", clock.monotonic)
+    monkeypatch.setattr("dreamscape.llm.time.sleep", clock.sleep)
+    provider, _ = _provider_with([_error(RateLimitError, 429, "try again in 3s"), "a", "b"])
+    assert _call(provider, json_mode=False) == "a"  # job 1: rejected once, waits 3.5s, succeeds
+    clock.sleeps.clear()
+    provider.limiter.pause(3.5)  # another 429 just now
+    assert _call(provider, json_mode=False) == "b"  # job 2 on the same provider waits too
+    assert clock.sleeps == [pytest.approx(3.5)]
+
+
+def test_shared_limiter_spaces_concurrent_threads():
+    """Real threads and a real clock: N callers through one limiter take ~(N-1) intervals."""
+    import time
+
+    limiter = RateLimiter(1200)  # 50ms apart
+    starts = []
+    lock = threading.Lock()
+
+    def worker():
+        limiter.acquire()
+        with lock:
+            starts.append(time.monotonic())
+
+    threads = [threading.Thread(target=worker) for _ in range(5)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    starts.sort()
+    gaps = [b - a for a, b in zip(starts, starts[1:], strict=False)]
+    assert min(gaps) >= 0.04  # small slack for scheduler jitter
+
+
+def test_waiting_caller_rechecks_pause_set_while_it_slept():
+    clock = FakeClock()
+    limiter = RateLimiter(60, clock=clock.monotonic, sleep=None)
+    limiter.acquire()  # first slot is free; next one is 1s later
+
+    def sleep_and_get_rate_limited(seconds):
+        clock.sleeps.append(seconds)
+        clock.now += seconds
+        if len(clock.sleeps) == 1:
+            limiter.pause(10.0)  # another thread hit a 429 while we were waiting
+
+    limiter._sleep = sleep_and_get_rate_limited
+    limiter.acquire()
+    assert clock.sleeps[0] == pytest.approx(1.0)
+    assert sum(clock.sleeps) >= 11.0 - 1e-9
