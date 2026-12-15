@@ -24,6 +24,9 @@ def print_event(event: str, data: dict) -> None:
         print(f"  -> kept {data['winner']}: {data['reasoning']}")
         for issue in data["issues"]:
             print(f"  ! {issue}")
+        if data.get("revised"):
+            remaining = data.get("remaining_issues") or []
+            print(f"  ~ revised once; {len(remaining)} issue(s) remain")
 
 
 def build_parser() -> argparse.ArgumentParser:

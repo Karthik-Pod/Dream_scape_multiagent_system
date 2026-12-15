@@ -20,7 +20,8 @@ code with a smaller dependency footprint, working fallbacks and tests.
                                       |
    3. judge     Coordinator scores coherence, character consistency, arc fit
                                       |
-   4. check     consistency check of the kept passage against memory
+   4. check     consistency check of the kept passage against memory;
+                on failure, one revise pass + one re-check (never loops)
                                       |
    5. commit    passage appended; character notes updated
 ```

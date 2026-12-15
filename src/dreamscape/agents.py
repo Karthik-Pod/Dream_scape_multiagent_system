@@ -212,6 +212,28 @@ class Coordinator:
             return ConsistencyReport(True)
         return ConsistencyReport(bool(data.get("consistent", True)), [str(i) for i in data.get("issues", [])])
 
+    def revise(self, segment: str, issues: list[str], ctx: RoundContext) -> str | None:
+        """Rewrite `segment` so it no longer has `issues`. Returns None if no usable revision came back.
+
+        The edit is deliberately minimal: the passage already won the vote, so we fix the
+        contradictions and keep its voice, events and length rather than writing a new one.
+        """
+        listed = "\n".join(f"- {issue}" for issue in issues) or "- (unspecified contradiction)"
+        system = (
+            "You are the continuity editor of a writers' room. Revise the passage so it fixes the listed "
+            "continuity issues against the story so far, the characters and the world rules. Change as little "
+            "as possible: keep its events, voice, tone and roughly its length.\n"
+            'Return JSON: {"segment": str}'
+        )
+        user = f"{_context_block(ctx)}\n\nPassage to revise:\n{segment}\n\nContinuity issues:\n{listed}"
+        try:
+            data = complete_json(self.llm, system, user, tier="smart", temperature=0.3, max_tokens=900)
+        except Exception as exc:  # noqa: BLE001 - a failed revision keeps the original passage
+            log.warning("Revision skipped: %s", exc)
+            return None
+        revised = str(data.get("segment", "")).strip()
+        return revised or None
+
     @staticmethod
     def _fallback(candidates: list[Proposal], reason: str) -> Verdict:
         longest = max(candidates, key=lambda p: len(p.segment))

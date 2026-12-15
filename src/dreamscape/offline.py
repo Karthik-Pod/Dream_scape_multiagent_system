@@ -46,6 +46,9 @@ class OfflineLLM:
         if "coordinator of a writers' room" in system:
             agents = re.findall(r"^\[(\w+)\] \(tone:", user, flags=re.MULTILINE)
             return _dump(winner=agents[n % len(agents)] if agents else "Plot", reasoning="offline pick", scores={})
+        if "continuity editor" in system:
+            passage = user.split("Passage to revise:\n", 1)[-1].split("\n\nContinuity issues:", 1)[0]
+            return _dump(segment=f"{passage.strip()} (revised)")
         if "contradicts" in system:
             return _dump(consistent=True, issues=[])
         if "Split the story" in system:
