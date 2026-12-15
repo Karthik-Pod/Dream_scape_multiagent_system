@@ -24,6 +24,10 @@ class RoundResult:
     proposals: list[Proposal]
     verdict: Verdict
     issues: list[str] = field(default_factory=list)
+    # Set when the consistency check failed and the winning draft was revised before being kept.
+    revised: bool = False
+    original_segment: str | None = None
+    remaining_issues: list[str] = field(default_factory=list)
 
 
 class StoryEngine:
@@ -33,12 +37,14 @@ class StoryEngine:
         agent_specs: Sequence[AgentSpec] = DEFAULT_AGENTS,
         *,
         parallel_proposals: bool = True,
+        revise_on_inconsistency: bool = True,
         on_event: EventHandler | None = None,
     ):
         self.llm = llm
         self.agents = [StoryAgent(spec, llm) for spec in agent_specs]
         self.coordinator = Coordinator(llm)
         self.parallel_proposals = parallel_proposals
+        self.revise_on_inconsistency = revise_on_inconsistency
         self._emit = on_event or (lambda _event, _data: None)
 
     def start(self, prompt: str) -> StoryMemory:
@@ -88,18 +94,59 @@ class StoryEngine:
         verdict = self.coordinator.judge(proposals, ctx)
         chosen = next(p for p in proposals if p.agent == verdict.winner)
         report = self.coordinator.check_consistency(chosen.segment, ctx)
+        segment = chosen.segment
+        revised, remaining = False, list(report.issues)
         if not report.consistent:
             log.info("Round %d consistency issues: %s", round_number, report.issues)
+            if self.revise_on_inconsistency:
+                segment, revised, remaining = self._revise_once(round_number, chosen.segment, report.issues, ctx)
 
-        memory.add_segment(Segment(round_number, chosen.agent, stage, chosen.tone, chosen.segment))
+        memory.add_segment(Segment(round_number, chosen.agent, stage, chosen.tone, segment))
         for name, note in (chosen.extras.get("character_updates") or {}).items():
             memory.note_character(str(name), str(note))
 
         self._emit(
             "round_end",
-            {"round": round_number, "winner": verdict.winner, "reasoning": verdict.reasoning, "issues": report.issues},
+            {
+                "round": round_number,
+                "winner": verdict.winner,
+                "reasoning": verdict.reasoning,
+                "issues": report.issues,
+                "revised": revised,
+                "remaining_issues": remaining,
+            },
         )
-        return RoundResult(round_number, stage, intents, proposals, verdict, report.issues)
+        return RoundResult(
+            round_number,
+            stage,
+            intents,
+            proposals,
+            verdict,
+            report.issues,
+            revised=revised,
+            original_segment=chosen.segment if revised else None,
+            remaining_issues=remaining,
+        )
+
+    def _revise_once(
+        self, round_number: int, segment: str, issues: list[str], ctx: RoundContext
+    ) -> tuple[str, bool, list[str]]:
+        """One revise pass on the winning draft, then one re-check. Never loops.
+
+        Returns (segment to keep, whether it was revised, issues still open). If the
+        revision fails or comes back empty, the original draft is kept with its issues.
+        """
+        revised = self.coordinator.revise(segment, issues, ctx)
+        if not revised or revised == segment:
+            log.info("Round %d: revision produced nothing new; keeping the original draft", round_number)
+            return segment, False, list(issues)
+
+        recheck = self.coordinator.check_consistency(revised, ctx)
+        remaining = [] if recheck.consistent else list(recheck.issues)
+        if remaining:
+            log.info("Round %d: issues remain after revision: %s", round_number, remaining)
+        self._emit("revision", {"round": round_number, "issues": issues, "remaining_issues": remaining})
+        return revised, True, remaining
 
     def _collect_proposals(self, ctx: RoundContext) -> list[Proposal]:
         # All agents see the same finished discussion, so proposals are independent and can run concurrently.

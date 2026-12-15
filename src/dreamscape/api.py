@@ -50,7 +50,9 @@ def _event(run_id: str, phase: str, status: str, detail: str = "") -> None:
 def _job(run: Run, request: StoryRequest) -> None:
     def on_story_event(event: str, data: dict) -> None:
         if event == "round_end":
-            _event(run.id, "story", "running", f"round {data['round']}: kept the {data['winner']} agent's passage")
+            note = " (revised for continuity)" if data.get("revised") else ""
+            detail = f"round {data['round']}: kept the {data['winner']} agent's passage{note}"
+            _event(run.id, "story", "running", detail)
 
     phase = "story"
     try:
