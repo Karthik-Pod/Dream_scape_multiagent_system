@@ -15,6 +15,23 @@ def test_write_and_scene_files(tmp_path):
     assert run.load_scenes() == scenes
 
 
+def test_write_story_saves_round_transcripts(tmp_path):
+    run = write_story(OfflineLLM(), "premise", 3, tmp_path)
+    rounds = run.load_rounds()
+    story = run.load_story()
+
+    assert [r["round"] for r in rounds] == [1, 2, 3]
+    for record, segment in zip(rounds, story.segments, strict=True):
+        agents = {p["agent"] for p in record["proposals"]}
+        assert {i["agent"] for i in record["intents"]} == agents
+        assert all(p["segment"] and p["tone"] for p in record["proposals"])
+        verdict = record["verdict"]
+        assert verdict["winner"] == segment.agent  # transcript agrees with the committed story
+        assert sorted(verdict["shown_order"]) == sorted(agents)
+        assert {"reasoning", "scores", "fallback"} <= verdict.keys()
+        assert record["arc_stage"] == segment.arc_stage
+
+
 def test_render_offline_produces_video(tmp_path):
     pytest.importorskip("PIL")
     pytest.importorskip("imageio_ffmpeg")

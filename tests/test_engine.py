@@ -1,4 +1,6 @@
 import json
+import random
+import re
 
 import pytest
 
@@ -77,11 +79,64 @@ def test_coordinator_survives_garbage_output():
     assert verdict.winner == "Emotion"
 
 
-def test_coordinator_accepts_valid_choice():
-    reply = '{"winner": "Plot", "reasoning": "tight", "scores": {"Plot": 27, "Emotion": "n/a"}}'
-    verdict = Coordinator(ScriptedLLM(reply)).judge(PROPOSALS, CTX)
+class RecordingJudge:
+    """Picks whichever proposal contains `pick_text`, answering by label like a blind judge must."""
+
+    def __init__(self, pick_text, winner_format="{}"):
+        self.pick_text = pick_text
+        self.winner_format = winner_format
+        self.prompts = []
+
+    def complete(self, system, user, **kwargs):
+        self.prompts.append((system, user))
+        blocks = re.findall(r"^\[(\w+)\] \(tone: \w+\)\n(.*)$", user, flags=re.MULTILINE)
+        label = next(lbl for lbl, text in blocks if self.pick_text in text)
+        scores = {lbl: (27 if lbl == label else 12) for lbl, _ in blocks}
+        scores["Z"] = 99  # a label that was never shown is ignored
+        return json.dumps({"winner": self.winner_format.format(label), "reasoning": "tight", "scores": scores})
+
+
+def test_coordinator_accepts_valid_label_and_maps_back_to_agent():
+    verdict = Coordinator(RecordingJudge("short"), rng=random.Random(0)).judge(PROPOSALS, CTX)
     assert verdict.winner == "Plot" and not verdict.fallback
-    assert verdict.scores == {"Plot": 27.0}
+    assert verdict.scores == {"Plot": 27.0, "Emotion": 12.0}
+    assert sorted(verdict.shown_order) == ["Emotion", "Plot"]
+
+
+@pytest.mark.parametrize("fmt", ["{}", "Proposal {}", "[{}]", " {} "])
+def test_coordinator_tolerates_label_formatting(fmt):
+    verdict = Coordinator(RecordingJudge("longer", fmt), rng=random.Random(1)).judge(PROPOSALS, CTX)
+    assert verdict.winner == "Emotion" and not verdict.fallback
+
+
+def test_judge_never_sees_agent_names():
+    judge = RecordingJudge("short")
+    Coordinator(judge, rng=random.Random(0)).judge(PROPOSALS, CTX)
+    system, user = judge.prompts[0]
+    listing = user.split("Proposals:", 1)[1]
+    for spec in DEFAULT_AGENTS:
+        assert f"[{spec.name}]" not in listing
+    assert "agent name" not in system
+
+
+def test_judge_shuffles_presentation_order():
+    proposals = [Proposal(spec.name, f"passage by {spec.name}") for spec in DEFAULT_AGENTS]
+    coordinator = Coordinator(RecordingJudge("passage"), rng=random.Random(42))
+    orders = {tuple(coordinator.judge(proposals, CTX).shown_order) for _ in range(20)}
+    assert len(orders) > 1  # not a fixed order
+    assert all(sorted(o) == sorted(s.name for s in DEFAULT_AGENTS) for o in orders)
+
+
+def test_judge_shuffle_is_reproducible_with_a_seed():
+    proposals = [Proposal(spec.name, f"passage by {spec.name}") for spec in DEFAULT_AGENTS]
+    first = Coordinator(RecordingJudge("passage"), rng=random.Random(7)).judge(proposals, CTX)
+    second = Coordinator(RecordingJudge("passage"), rng=random.Random(7)).judge(proposals, CTX)
+    assert first.shown_order == second.shown_order
+
+
+def test_fallback_still_records_shown_order():
+    verdict = Coordinator(ScriptedLLM("not json at all"), rng=random.Random(0)).judge(PROPOSALS, CTX)
+    assert verdict.fallback and sorted(verdict.shown_order) == ["Emotion", "Plot"]
 
 
 def test_round_fails_loudly_when_every_agent_fails():

@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 
 from .agents import DEFAULT_AGENTS, AgentSpec, Coordinator, Intent, Proposal, RoundContext, StoryAgent, Verdict
 from .llm import LLM
@@ -24,6 +24,10 @@ class RoundResult:
     proposals: list[Proposal]
     verdict: Verdict
     issues: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        """JSON-ready transcript of the round: who said what, who proposed what, and how it was scored."""
+        return asdict(self)
 
 
 class StoryEngine:
