@@ -1,24 +1,32 @@
 """HTTP API for the web frontend. Run with: uvicorn dreamscape.api:app --reload
 
 A story is generated in a background thread and identified by its run folder name.
-Clients poll GET /api/story/{id} for progress events. Finished runs are read straight
-from disk, so the gallery survives server restarts; only in-flight progress is in memory.
+Clients follow progress either by streaming GET /api/story/{id}/events (Server-Sent
+Events, including each agent's intent as it is formed) or by polling GET /api/story/{id}.
+Finished runs are read straight from disk, so the gallery survives server restarts;
+only in-flight progress is in memory.
+
+All jobs share one LLM client, so the provider rate limit (e.g. Groq's requests per
+minute) is enforced across concurrent stories instead of per story.
 """
 
 from __future__ import annotations
 
+import asyncio
 import copy
+import json
 import logging
 import re
 import threading
+from collections.abc import AsyncIterator
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from .config import Settings
-from .llm import ProviderChain
+from .llm import LLM, ProviderChain
 from .pipeline import Run, make_scenes, render, write_story
 
 log = logging.getLogger(__name__)
@@ -30,6 +38,30 @@ RUN_ID = re.compile(r"^[0-9a-f]{8}$")
 _jobs: dict[str, dict] = {}
 _lock = threading.Lock()
 
+# One client for the whole process: its per-provider RateLimiter is what keeps
+# concurrent jobs under the provider's quota.
+_llm: LLM | None = None
+_llm_lock = threading.Lock()
+
+STREAM_POLL_SECONDS = 0.25
+STREAM_KEEPALIVE_SECONDS = 15.0
+
+
+def get_llm() -> LLM:
+    """Return the process-wide LLM client, building it on first use."""
+    global _llm
+    with _llm_lock:
+        if _llm is None:
+            _llm = ProviderChain.from_settings(settings)
+        return _llm
+
+
+def reset_llm() -> None:
+    """Drop the shared client (after settings change, and between tests)."""
+    global _llm
+    with _llm_lock:
+        _llm = None
+
 
 class StoryRequest(BaseModel):
     prompt: str = Field(min_length=3, max_length=500)
@@ -37,10 +69,13 @@ class StoryRequest(BaseModel):
     render_video: bool = True
 
 
-def _event(run_id: str, phase: str, status: str, detail: str = "") -> None:
+def _event(run_id: str, phase: str, status: str, detail: str = "", **extra) -> None:
+    """Append a progress event. `id` is its index, used by SSE clients to resume."""
     with _lock:
         job = _jobs[run_id]
-        job["events"].append({"phase": phase, "status": status, "detail": detail})
+        event = {"id": len(job["events"]), "phase": phase, "status": status, "detail": detail}
+        event.update(extra)
+        job["events"].append(event)
         if status == "failed":
             job["stage"] = "failed"
         elif phase == "done":
@@ -49,12 +84,39 @@ def _event(run_id: str, phase: str, status: str, detail: str = "") -> None:
 
 def _job(run: Run, request: StoryRequest) -> None:
     def on_story_event(event: str, data: dict) -> None:
-        if event == "round_end":
-            _event(run.id, "story", "running", f"round {data['round']}: kept the {data['winner']} agent's passage")
+        if event == "round_start":
+            _event(
+                run.id,
+                "story",
+                "running",
+                f"round {data['round']} ({data['arc_stage']})",
+                kind="round_start",
+                round=data["round"],
+            )
+        elif event == "intent":
+            _event(
+                run.id,
+                "story",
+                "running",
+                f"{data['agent']}: {data['intent']}",
+                kind="intent",
+                agent=data["agent"],
+                intent=data["intent"],
+            )
+        elif event == "round_end":
+            _event(
+                run.id,
+                "story",
+                "running",
+                f"round {data['round']}: kept the {data['winner']} agent's passage",
+                kind="round_end",
+                round=data["round"],
+                winner=data["winner"],
+            )
 
     phase = "story"
     try:
-        llm = ProviderChain.from_settings(settings)
+        llm = get_llm()
         _event(run.id, phase, "running", f"{request.rounds} rounds")
         write_story(llm, request.prompt, request.rounds, settings.output_dir, on_event=on_story_event, run=run)
         _event(run.id, phase, "complete")
@@ -103,6 +165,53 @@ def get_story(run_id: str) -> dict:
         job["story"] = run.load_story().text()
     job["has_video"] = run.video_file.exists()
     return job
+
+
+def _sse(event: dict | None, name: str = "progress") -> str:
+    """Format one Server-Sent Events frame."""
+    if event is None:
+        return f"event: {name}\ndata: {{}}\n\n"
+    return f"id: {event['id']}\nevent: {name}\ndata: {json.dumps(event)}\n\n"
+
+
+async def _event_stream(run_id: str, start: int) -> AsyncIterator[str]:
+    """Yield events from index `start` until the job stops running, then an `end` frame.
+
+    Events live in an in-memory list, so the stream polls it cheaply instead of
+    holding a thread per client. Runs not in memory (finished before a restart) end at once.
+    """
+    sent = start
+    idle = 0.0
+    while True:
+        with _lock:
+            job = _jobs.get(run_id)
+            pending = copy.deepcopy(job["events"][sent:]) if job else []
+            running = bool(job) and job["stage"] == "running"
+        for event in pending:
+            yield _sse(event)
+        sent += len(pending)
+        if not running:
+            yield _sse(None, "end")
+            return
+        if pending:
+            idle = 0.0
+        elif idle >= STREAM_KEEPALIVE_SECONDS:
+            yield ": keepalive\n\n"  # comment frame keeps proxies from closing an idle stream
+            idle = 0.0
+        await asyncio.sleep(STREAM_POLL_SECONDS)
+        idle += STREAM_POLL_SECONDS
+
+
+@app.get("/api/story/{run_id}/events")
+def stream_events(run_id: str, last_event_id: str | None = Header(None)) -> StreamingResponse:
+    """Stream progress as Server-Sent Events. Reconnects resume after `Last-Event-ID`."""
+    _run_or_404(run_id)
+    start = int(last_event_id) + 1 if last_event_id and last_event_id.isdigit() else 0
+    return StreamingResponse(
+        _event_stream(run_id, start),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @app.get("/api/story/{run_id}/video")

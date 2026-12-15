@@ -19,20 +19,77 @@ export default function Generate() {
   const [story,    setStory]    = useState('')
   const [logs,     setLogs]     = useState([])
   const [videoUrl, setVideoUrl] = useState(null)
-  const pollRef = useRef(null)
-  const logsRef = useRef(null)
+  const pollRef   = useRef(null)
+  const streamRef = useRef(null)
+  const logsRef   = useRef(null)
 
   useEffect(() => {
     if (logsRef.current) logsRef.current.scrollTop = logsRef.current.scrollHeight
   }, [logs])
 
-  useEffect(() => () => clearInterval(pollRef.current), [])
+  const stopUpdates = () => {
+    clearInterval(pollRef.current)
+    if (streamRef.current) streamRef.current.close()
+    streamRef.current = null
+  }
+
+  useEffect(() => stopUpdates, [])
 
   const applyEvents = (events) => {
     const latest = {}
     for (const e of events) latest[e.phase] = e.status
     setPhases(latest)
     setLogs(events)
+  }
+
+  // Fetch the job once: final story text, video link and terminal stage.
+  const finish = async (sid) => {
+    const job = await (await fetch(`${API}/api/story/${sid}`)).json()
+    applyEvents(job.events || [])
+    if (job.story) setStory(job.story)
+    if (job.stage === 'done') {
+      setStatus('complete')
+      if (job.has_video) setVideoUrl(`${API}/api/story/${sid}/video`)
+    } else if (job.stage === 'failed') {
+      setStatus('error')
+    }
+    return job.stage
+  }
+
+  // Fallback when the browser or a proxy can't hold an SSE connection.
+  const poll = (sid) => {
+    pollRef.current = setInterval(async () => {
+      try {
+        if ((await finish(sid)) !== 'running') clearInterval(pollRef.current)
+      } catch {
+        // transient network error: keep polling
+      }
+    }, POLL_MS)
+  }
+
+  // Live updates over Server-Sent Events: each agent intent arrives as it is formed.
+  const stream = (sid) => {
+    if (!window.EventSource) return poll(sid)
+    const events = []
+    const source = new EventSource(`${API}/api/story/${sid}/events`)
+    streamRef.current = source
+    source.addEventListener('progress', (msg) => {
+      const e = JSON.parse(msg.data)
+      if (events.length && events[events.length - 1].id >= e.id) return // replay after reconnect
+      events.push(e)
+      applyEvents([...events])
+    })
+    source.addEventListener('end', () => {
+      stopUpdates()
+      finish(sid).catch(() => setStatus('error'))
+    })
+    source.onerror = () => {
+      // EventSource retries on its own (resuming via Last-Event-ID); give up only if it closed.
+      if (source.readyState === EventSource.CLOSED) {
+        stopUpdates()
+        poll(sid)
+      }
+    }
   }
 
   const startGeneration = async () => {
@@ -57,24 +114,7 @@ export default function Generate() {
       return
     }
     setStoryId(sid)
-
-    pollRef.current = setInterval(async () => {
-      try {
-        const job = await (await fetch(`${API}/api/story/${sid}`)).json()
-        applyEvents(job.events || [])
-        if (job.story) setStory(job.story)
-        if (job.stage === 'done') {
-          clearInterval(pollRef.current)
-          setStatus('complete')
-          if (job.has_video) setVideoUrl(`${API}/api/story/${sid}/video`)
-        } else if (job.stage === 'failed') {
-          clearInterval(pollRef.current)
-          setStatus('error')
-        }
-      } catch {
-        // transient network error: keep polling
-      }
-    }, POLL_MS)
+    stream(sid)
   }
 
   const phaseColor = (s) => s === 'complete' ? '#4ade80' : s === 'running' ? 'var(--gold)' : s === 'failed' ? '#f87171' : 'var(--muted)'
@@ -221,7 +261,9 @@ export default function Generate() {
                   l.status==='failed'  ? '#f87171' : 'var(--muted)',
                   marginBottom:'4px',
                 }}>
-                  <span style={{ opacity:0.5 }}>[{l.phase}]</span> {l.detail || l.status}
+                  <span style={{ opacity:0.5 }}>[{l.kind === 'intent' ? l.agent : l.phase}]</span>{' '}
+                  {l.kind === 'intent' ? <span style={{ color:'var(--text)', fontStyle:'italic' }}>{l.intent}</span>
+                                       : (l.detail || l.status)}
                 </div>
               ))}
             </div>
@@ -244,7 +286,7 @@ export default function Generate() {
       )}
 
       {status !== 'idle' && (
-        <button onClick={() => { setStatus('idle'); setPrompt('') }}
+        <button onClick={() => { stopUpdates(); setStatus('idle'); setPrompt('') }}
           style={{ marginTop:'32px', padding:'12px 32px', background:'transparent',
             color:'var(--muted)', fontFamily:'var(--font-mono)', fontSize:'11px',
             letterSpacing:'0.15em', textTransform:'uppercase',

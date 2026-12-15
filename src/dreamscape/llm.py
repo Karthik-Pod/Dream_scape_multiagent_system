@@ -56,6 +56,46 @@ def retry_delay(exc: Exception, default: float = 5.0) -> float:
     return default
 
 
+class RateLimiter:
+    """Thread-safe request pacing shared by every caller of one provider.
+
+    Two rules, both enforced across threads:
+    - requests start at least ``60 / requests_per_minute`` seconds apart (0 disables spacing);
+    - after a 429, ``pause`` holds back *every* caller, not only the one that was rejected.
+
+    Callers reserve a start slot under the lock and sleep outside it, so waiting threads
+    don't serialise on the lock itself.
+    """
+
+    def __init__(self, requests_per_minute: int = 0, *, clock=None, sleep=None):
+        self.interval = 60.0 / requests_per_minute if requests_per_minute > 0 else 0.0
+        # Resolve time functions at call time so tests can patch dreamscape.llm.time.
+        self._clock = clock or (lambda: time.monotonic())
+        self._sleep = sleep or (lambda seconds: time.sleep(seconds))
+        self._lock = threading.Lock()
+        self._next_slot = 0.0
+        self._paused_until = 0.0
+
+    def acquire(self) -> None:
+        """Block until this caller may send one request."""
+        while True:
+            with self._lock:
+                now = self._clock()
+                start = max(now, self._next_slot, self._paused_until)
+                self._next_slot = start + self.interval
+            if start > now:
+                self._sleep(start - now)
+            with self._lock:
+                # A 429 seen by another thread while we slept moves the pause past our slot: wait again.
+                if self._paused_until <= start:
+                    return
+
+    def pause(self, seconds: float) -> None:
+        """Hold back all callers for `seconds` (e.g. the provider's suggested retry wait)."""
+        with self._lock:
+            self._paused_until = max(self._paused_until, self._clock() + seconds)
+
+
 @dataclass
 class Provider:
     name: str
@@ -66,8 +106,10 @@ class Provider:
     requests_per_minute: int = 0  # 0 = no client-side limit
     max_rate_limit_retries: int = 6
     _client: Any = field(default=None, init=False, repr=False)
-    _lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
-    _last_request: float = field(default=0.0, init=False, repr=False)
+    limiter: RateLimiter = field(init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        self.limiter = RateLimiter(self.requests_per_minute)
 
     def client(self):
         if self._client is None:
@@ -76,16 +118,6 @@ class Provider:
             # Retries are handled here, where we can honour the provider's suggested wait.
             self._client = OpenAI(api_key=self.api_key, base_url=self.base_url, max_retries=0)
         return self._client
-
-    def _throttle(self) -> None:
-        """Space requests evenly so concurrent agents stay under the provider's per-minute limit."""
-        if self.requests_per_minute <= 0:
-            return
-        with self._lock:
-            wait = self._last_request + 60.0 / self.requests_per_minute - time.monotonic()
-            if wait > 0:
-                time.sleep(wait)
-            self._last_request = time.monotonic()
 
     def complete(self, system, user, *, tier, temperature, max_tokens, json_mode) -> str:
         from openai import BadRequestError, RateLimitError
@@ -109,15 +141,15 @@ class Provider:
                 kwargs["response_format"] = {"type": "json_object"}
             else:
                 kwargs.pop("response_format", None)
-            self._throttle()
+            self.limiter.acquire()
             try:
                 response = self.client().chat.completions.create(**kwargs)
             except RateLimitError as exc:
                 if attempt == self.max_rate_limit_retries:
                     raise
                 delay = retry_delay(exc)
-                log.info("%s rate limited, waiting %.1fs", self.name, delay)
-                time.sleep(delay)
+                log.info("%s rate limited, pausing all callers for %.1fs", self.name, delay)
+                self.limiter.pause(delay)  # the next acquire() waits it out, as do concurrent jobs
                 continue
             except BadRequestError as exc:
                 # Server-side JSON validation can reject output our own parser would accept.
